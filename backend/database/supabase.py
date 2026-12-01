@@ -122,17 +122,20 @@ def get_case(
         case_id:int
 ):
     """
-    Retrieve a case.
+    Retrieve a case, or None if it does not exist.
+
+    (.single() raised PGRST116 for a missing case, which turned the
+    endpoints' 404 into a 500 - found by the Postman API tests.)
     """
     response = (
         supabase.table("cases")
         .select("*")
         .eq("case_id", case_id)
-        .single()
+        .limit(1)
         .execute()
     )
 
-    return response.data
+    return response.data[0] if response.data else None
 
 
 import time
@@ -347,6 +350,12 @@ def get_clustering_metadata():
 from datetime import datetime
 
 
+from datetime import datetime, timezone
+
+
+from datetime import datetime, timezone
+
+
 def update_clustering_metadata(
     last_case_count: int = None,
     total_topics: int = None,
@@ -354,51 +363,137 @@ def update_clustering_metadata(
     clustering_version: int = None,
 ):
     """
-    Update clustering metadata after a successful BERTopic run.
+    Create or update clustering metadata.
+
+    If no metadata row exists:
+        INSERT the first row.
+
+    If metadata already exists:
+        UPDATE the latest row.
     """
 
     update_data = {
-        "last_clustered_at": datetime.utcnow().isoformat()
+        "last_clustered_at":
+            datetime.now(
+                timezone.utc
+            ).isoformat()
     }
 
     if last_case_count is not None:
-        update_data["last_case_count"] = last_case_count
+        update_data[
+            "last_case_count"
+        ] = last_case_count
 
     if total_topics is not None:
-        update_data["total_topics"] = total_topics
+        update_data[
+            "total_topics"
+        ] = total_topics
 
     if outlier_rate is not None:
-        update_data["outlier_rate"] = outlier_rate
+        update_data[
+            "outlier_rate"
+        ] = outlier_rate
 
     if clustering_version is not None:
-        update_data["clustering_version"] = clustering_version
+        update_data[
+            "clustering_version"
+        ] = clustering_version
 
-    response = (
-        supabase.table("clustering_metadata")
-        .update(update_data)
-        .eq("metadata_id", 1)
+    # =====================================================
+    # Check whether metadata exists
+    # =====================================================
+
+    existing = (
+        supabase
+        .table("clustering_metadata")
+        .select("metadata_id")
+        .order(
+            "metadata_id",
+            desc=True
+        )
+        .limit(1)
         .execute()
     )
 
-    return True
+    # =====================================================
+    # NO ROW EXISTS -> INSERT
+    # =====================================================
+
+    if not existing.data:
+
+        response = (
+            supabase
+            .table("clustering_metadata")
+            .insert(update_data)
+            .execute()
+        )
+
+        if not response.data:
+
+            raise RuntimeError(
+                "Failed to create "
+                "clustering metadata."
+            )
+
+        return response.data[0]
+
+    # =====================================================
+    # ROW EXISTS -> UPDATE LATEST
+    # =====================================================
+
+    metadata_id = (
+        existing.data[0][
+            "metadata_id"
+        ]
+    )
+
+    response = (
+        supabase
+        .table("clustering_metadata")
+        .update(update_data)
+        .eq(
+            "metadata_id",
+            metadata_id
+        )
+        .execute()
+    )
+
+    if not response.data:
+
+        raise RuntimeError(
+            "Failed to update "
+            "clustering metadata."
+        )
+
+    return response.data[0]
 def get_all_cases():
     """
-    Fetch all representative cases for BERTopic clustering.
+    Fetch all representative cases for BERTopic clustering
+    in deterministic case_id order.
     """
 
     response = (
         supabase.table("cases")
-        .select("case_id, representative_text")
+        .select(
+            "case_id, representative_text"
+        )
+        .order(
+            "case_id",
+            desc=False
+        )
         .execute()
     )
 
     return response.data
 def update_case_topic(
     case_id: int,
-    topic_id: int,
+    topic_id: int | None,
 ):
     """
     Assign a topic to a case.
+
+    topic_id=None clears the current topic assignment,
+    which is also used for BERTopic outliers.
     """
 
     response = (
@@ -488,6 +583,84 @@ def create_benchmark(
     )
 
     return response.data[0]
+def clear_all_case_topics():
+    """
+    Clear clustering-derived topic assignments from all cases.
+
+    Does NOT delete cases.
+    """
+
+    cases = (
+        supabase.table("cases")
+        .select("case_id")
+        .execute()
+    )
+
+    for case in cases.data:
+
+        (
+            supabase.table("cases")
+            .update(
+                {
+                    "topic_id": None
+                }
+            )
+            .eq(
+                "case_id",
+                case["case_id"]
+            )
+            .execute()
+        )
+
+    return len(cases.data)
+
+
+def delete_all_topics():
+    """
+    Delete all existing topic rows.
+
+    IMPORTANT:
+    Case topic references must be cleared first.
+    """
+
+    topics = get_all_topics()
+
+    deleted = 0
+
+    for topic in topics:
+
+        (
+            supabase.table("topics")
+            .delete()
+            .eq(
+                "topic_id",
+                topic["topic_id"]
+            )
+            .execute()
+        )
+
+        deleted += 1
+
+    return deleted
+def get_case_topic_assignments():
+    """
+    Fetch current case-to-topic assignments
+    in deterministic case_id order.
+    """
+
+    response = (
+        supabase.table("cases")
+        .select(
+            "case_id, topic_id"
+        )
+        .order(
+            "case_id",
+            desc=False
+        )
+        .execute()
+    )
+
+    return response.data
 def get_benchmarks():
 
     response = (
@@ -544,7 +717,7 @@ def get_case_history(case_id):
         supabase
         .table("complaint_windows")
         .select(
-            "complaint_ct"
+            "complaint_ct, window_start"
         )
         .eq(
             "case_id",
@@ -557,37 +730,83 @@ def get_case_history(case_id):
     )
 
     return response.data
+def get_case_history_bulk(case_ids):
+
+    if not case_ids:
+        return []
+
+    response = (
+        supabase
+        .table("complaint_windows")
+        .select(
+            "case_id, complaint_ct, window_start"
+        )
+        .in_(
+            "case_id",
+            case_ids
+        )
+        .order(
+            "window_start"
+        )
+        .execute()
+    )
+
+    return response.data
 #collection api 
+PAGE_SIZE = 1000  # Supabase (PostgREST) returns at most 1000 rows per request
+
+
+def _select_all(table: str, order_by: str, columns: str = "*"):
+    """Read every row of a table, one page at a time, in a stable order."""
+    rows = []
+    start = 0
+    while True:
+        response = (
+            supabase
+            .table(table)
+            .select(columns)
+            .order(order_by)
+            .range(start, start + PAGE_SIZE - 1)
+            .execute()
+        )
+        rows.extend(response.data)
+        if len(response.data) < PAGE_SIZE:
+            return rows
+        start += PAGE_SIZE
+
+
 def get_cases():
 
-    response = (
-        supabase
-        .table("cases")
-        .select("*")
-        .execute()
-    )
+    # every case (paged past 1,000 rows); cases absorbed by a re-joining pass
+    # (cases.merged_into) are hidden - filtered here so this also works before
+    # the merged_into migration
+    return [c for c in _select_all("cases", "case_id") if not c.get("merged_into")]
 
-    return response.data
+
 def get_complaints():
 
-    response = (
-        supabase
-        .table("complaints")
-        .select("*")
-        .execute()
-    )
+    return _select_all("complaints", "complaint_id")
 
-    return response.data
+
 def get_topics():
 
-    response = (
-        supabase
-        .table("topics")
-        .select("*")
-        .execute()
-    )
+    return _select_all("topics", "topic_id")
 
-    return response.data
+
+def get_case_original_texts():
+    """
+    {case_id: original text of the case's first complaint}.
+
+    cases.representative_text holds the cleaned text (stop-words removed),
+    which is hard to read on the dashboard.
+    """
+    rows = _select_all("complaints", "complaint_id", "complaint_id,case_id,complaint_text,created_at")
+    rows = [r for r in rows if r.get("case_id") is not None and r.get("complaint_text")]
+    rows.sort(key=lambda r: (r.get("created_at") or "", r["complaint_id"]))
+    texts = {}
+    for r in rows:
+        texts.setdefault(r["case_id"], r["complaint_text"])
+    return texts
 def upsert_complaint_window(
     case_id: int,
     window_hours: int = 6
@@ -761,6 +980,28 @@ def save_rca(
     ).execute()
 
     return result.data
+def save_escalation(case_id, department, receiver, rca_id=None):
+    """Record an approved escalation (case_escalations, see schema.sql). A missing table is logged and
+    ignored, so escalation still works on a database that has not run the migration yet."""
+    try:
+        return supabase.table("case_escalations").insert({
+            "case_id": case_id,
+            "department": department,
+            "receiver": receiver,
+            "rca_id": rca_id,
+        }).execute().data
+    except Exception as exc:
+        print(f"Escalation not recorded (case_escalations): {exc}")
+        return None
+
+
+def get_escalations(case_id):
+    try:
+        return supabase.table("case_escalations").select("*").eq("case_id", case_id)             .order("escalated_at", desc=True).execute().data
+    except Exception:
+        return []
+
+
 def get_rca(
     case_id
 ):
@@ -799,3 +1040,68 @@ def get_spike_cases():
     )
 
     return result.data
+def get_complaint_volume_by_day():
+
+    response = (
+        supabase
+        .table("complaints")
+        .select("created_at")
+        .order("created_at")
+        .execute()
+    )
+
+    return response.data
+
+# ==========================================================
+# Case re-joining (backend/services/rejoin.py)
+# ==========================================================
+
+def reassign_case_complaints(from_case_id, to_case_id):
+    """Move every complaint of one case to another (re-joining)."""
+    response = (
+        supabase.table("complaints")
+        .update({"case_id": to_case_id, "is_duplicate": True})
+        .eq("case_id", from_case_id)
+        .execute()
+    )
+    return response.data
+
+
+def move_case_windows(from_case_id, to_case_id):
+    """Add one case's 6-hour complaint counts to another's, then remove them."""
+    rows = (
+        supabase.table("complaint_windows")
+        .select("window_start, window_end, complaint_ct")
+        .eq("case_id", from_case_id)
+        .execute()
+    ).data
+    for r in rows:
+        existing = (
+            supabase.table("complaint_windows")
+            .select("window_id, complaint_ct")
+            .eq("case_id", to_case_id)
+            .eq("window_start", r["window_start"])
+            .execute()
+        ).data
+        if existing:
+            supabase.table("complaint_windows").update(
+                {"complaint_ct": int(existing[0]["complaint_ct"]) + int(r["complaint_ct"])}
+            ).eq("window_id", existing[0]["window_id"]).execute()
+        else:
+            supabase.table("complaint_windows").insert(
+                {"case_id": to_case_id, "window_start": r["window_start"],
+                 "window_end": r["window_end"], "complaint_ct": int(r["complaint_ct"])}
+            ).execute()
+    supabase.table("complaint_windows").delete().eq("case_id", from_case_id).execute()
+    return len(rows)
+
+
+def mark_case_merged(case_id, into_case_id):
+    """Keep the absorbed case's row for the audit trail, hidden from get_cases()."""
+    response = (
+        supabase.table("cases")
+        .update({"merged_into": into_case_id, "report_count": 0, "spike_status": False})
+        .eq("case_id", case_id)
+        .execute()
+    )
+    return response.data
