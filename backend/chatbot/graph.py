@@ -19,6 +19,7 @@ from backend.chatbot.tools import (
     get_topic,
     list_topics,
     get_case_rca,
+    list_spiking_cases,
 )
 
 from backend.llm.provider import (
@@ -34,6 +35,7 @@ TOOLS = [
     get_topic,
     list_topics,
     get_case_rca,
+    list_spiking_cases,
 ]
 
 

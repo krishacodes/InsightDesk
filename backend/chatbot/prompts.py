@@ -34,6 +34,7 @@ TOOL USAGE:
 - Available topics -> list_topics
 - RCA, probable cause, affected segment, severity, confidence,
   recommended action, or RCA evidence -> get_case_rca
+- Which cases are spiking, surging or need urgent attention -> list_spiking_cases
 
 When a case contains a topic_id and the user asks what the case is about,
 you may retrieve the corresponding topic if its meaning would materially

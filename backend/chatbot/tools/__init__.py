@@ -11,11 +11,14 @@ from .topic_tools import (
 from .rca_tools import (
     get_case_rca,
 )
-
+from .spike_tools import (
+    list_spiking_cases,
+)
 __all__ = [
     "get_case_details",
     "get_complaints_for_case",
     "get_topic",
     "list_topics",
     "get_case_rca",
+    "list_spiking_cases",
 ]
